@@ -1,4 +1,4 @@
-# Analyze Codex Tokens
+# 🧠 Analyze Codex Tokens
 
 Analyze token usage, prompts, and subagent activity from local Codex session logs. The analyzer runs offline and uses only the Python standard library.
 
@@ -8,7 +8,7 @@ Analyze token usage, prompts, and subagent activity from local Codex session log
 
 This project is an independent analyzer for OpenAI Codex.
 
-## Quick start
+## ▶️ Quick start
 
 Download [v1.1.0](https://github.com/informigados/analyze-codex-tokens/releases/tag/v1.1.0) or clone the repository. Run the script with Python 3.10 or newer.
 
@@ -24,7 +24,7 @@ py analyze-codex-tokens.py --since-days 7 --lang pt-br --redact-prompts
 
 The script recursively scans `sessions/` and `archived_sessions/` in the Codex home directory, which defaults to `~/.codex`. It reads JSONL session logs and includes sessions with positive recorded token usage. If a session appears in both directories, the report counts it once using the copy with the highest recorded total. Date filters select sessions by their start time in UTC and count each included session's full recorded usage.
 
-## Reports
+## 📂 Reports
 
 By default, each run writes to a new folder under `./reports/<lang>-YYYY-MM-DD_HHMMSS/`. Passing `./reports` or `./reports/<lang>` also creates a timestamped folder. Other output paths are used as given and must be free of existing report files and the `prompts/` folder.
 
@@ -38,7 +38,7 @@ Rankings use token counts. Cached input and reasoning output are separate breakd
 
 Prompt text is included by default. Use `--redact-prompts` to replace it with character counts in console output and all reports. Reports can still contain project names, paths, session identifiers, and timestamps. Review them before sharing and keep local JSONL logs out of version control. See [SECURITY.md](SECURITY.md).
 
-## Options
+## 🧩 Options
 
 Command-line options take precedence over their environment fallbacks. Use one date filter per run. When both date variables are set, `SINCE_DATE` takes precedence.
 
@@ -56,7 +56,7 @@ Command-line options take precedence over their environment fallbacks. Use one d
 
 For Boolean environment variables, use `true` or `false`.
 
-## Tests
+## ✅ Tests
 
 ```sh
 python -m unittest discover -s tests -v
@@ -64,7 +64,7 @@ python -m unittest discover -s tests -v
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidance on test fixtures and bug reports.
 
-## Changelog
+## 📝 Changelog
 
 ### 1.1.0
 
@@ -77,7 +77,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidance on test fixtures and bug rep
 
 - Initial release.
 
-## Authors and license
+## 👥 Authors and license
 
 - [Alex Brito](https://github.com/alexbritodev)
 - [INformigados](https://github.com/informigados)
