@@ -17,11 +17,15 @@ import os
 import re
 import shutil
 import sys
+import unicodedata
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
+
+VERSION = "1.1.0"
 
 
 def parse_optional_int_env(name: str) -> int | None:
@@ -142,6 +146,7 @@ TRANSLATIONS = {
         "unknown": "unknown",
         "console_scanning": "Scanning Codex sessions...",
         "console_found_projects": "Found {count} projects",
+        "console_empty": "No sessions with recorded token usage matched. Check the Codex directory and date filters.",
         "console_total_summary": "Total: {tokens} tokens across {sessions} sessions in {projects} projects",
         "console_top_10": "Top 10 costliest sessions:",
         "console_no_prompt": "no prompt captured",
@@ -222,6 +227,7 @@ TRANSLATIONS = {
         "unknown": "desconhecido",
         "console_scanning": "Analisando sessões do Codex...",
         "console_found_projects": "Encontrados {count} projetos",
+        "console_empty": "Nenhuma sessão com uso de tokens correspondeu aos filtros. Verifique a pasta do Codex e o período.",
         "console_total_summary": "Total: {tokens} tokens em {sessions} sessões de {projects} projetos",
         "console_top_10": "Top 10 sessões mais caras:",
         "console_no_prompt": "nenhum prompt capturado",
@@ -302,6 +308,7 @@ TRANSLATIONS = {
         "unknown": "desconhecido",
         "console_scanning": "A analisar sessões do Codex...",
         "console_found_projects": "Encontrados {count} projetos",
+        "console_empty": "Nenhuma sessão com utilização de tokens correspondeu aos filtros. Verifique a pasta do Codex e o período.",
         "console_total_summary": "Total: {tokens} tokens em {sessions} sessões de {projects} projetos",
         "console_top_10": "Top 10 sessões mais dispendiosas:",
         "console_no_prompt": "nenhum prompt capturado",
@@ -382,6 +389,7 @@ TRANSLATIONS = {
         "unknown": "desconocido",
         "console_scanning": "Escaneando sesiones de Codex...",
         "console_found_projects": "Se encontraron {count} proyectos",
+        "console_empty": "Ninguna sesión con uso de tokens coincide con los filtros. Comprueba la carpeta de Codex y el período.",
         "console_total_summary": "Total: {tokens} tokens en {sessions} sesiones de {projects} proyectos",
         "console_top_10": "Top 10 sesiones más costosas:",
         "console_no_prompt": "no se capturó ningún prompt",
@@ -433,6 +441,29 @@ def resolve_output_dir(raw_output_dir: str | None, lang_code: str) -> Path:
     return output_dir
 
 
+def prepare_output_dir(raw_output_dir: str | None) -> None:
+    global OUTPUT_DIR
+    explicit_dir = Path(raw_output_dir).expanduser() if raw_output_dir else None
+    if OUTPUT_DIR != explicit_dir:
+        base_dir = OUTPUT_DIR
+        base_dir.parent.mkdir(parents=True, exist_ok=True)
+        suffix = 1
+        while True:
+            try:
+                OUTPUT_DIR.mkdir()
+                break
+            except FileExistsError:
+                suffix += 1
+                OUTPUT_DIR = base_dir.with_name(f"{base_dir.name}-{suffix}")
+    else:
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        for name in ("token_report.md", "token_report.json"):
+            path = OUTPUT_DIR / name
+            if path.exists() or path.is_symlink():
+                raise FileExistsError(f"Report output already exists: {path}")
+    (OUTPUT_DIR / "prompts").mkdir()
+
+
 OUTPUT_DIR = resolve_output_dir(OUTPUT_DIR_ENV, REPORT_LANG)
 
 # Filter: only include sessions that started within the last N days (None = all time)
@@ -443,11 +474,15 @@ WRITE_JSON = parse_bool_env("WRITE_JSON", default=True)
 
 
 def parse_iso_datetime(value: str | None) -> datetime | None:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        iso_value = value[:-1] + "+00:00" if value.endswith("Z") else value
+        timestamp = datetime.fromisoformat(iso_value)
+        if timestamp.tzinfo is None:
+            return timestamp.replace(tzinfo=timezone.utc)
+        return timestamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
 
 
@@ -470,46 +505,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=tr("app_description")
     )
-    parser.add_argument(
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    date_filter = parser.add_mutually_exclusive_group()
+    date_filter.add_argument(
         "--since-days",
         type=int,
-        default=SINCE_DAYS,
         help="Only include sessions started within the last N days.",
     )
-    parser.add_argument(
+    date_filter.add_argument(
         "--since-date",
-        default=SINCE_DATE,
         help="Only include sessions started on/after YYYY-MM-DD.",
     )
     parser.add_argument(
         "--codex-home",
-        default=str(CODEX_HOME),
+        default=os.environ.get("CODEX_HOME") or str(Path.home() / ".codex"),
         help="Path to Codex home directory (default: ~/.codex).",
     )
     parser.add_argument(
         "--output-dir",
-        default=OUTPUT_DIR_ENV,
+        default=os.environ.get("OUTPUT_DIR"),
         help="Directory for generated reports.",
     )
     parser.add_argument(
         "--redact-prompts",
         action=argparse.BooleanOptionalAction,
-        default=REDACT_PROMPTS,
+        default=parse_bool_env("REDACT_PROMPTS"),
         help="Redact prompt text in console output and generated reports.",
     )
     parser.add_argument(
         "--json",
         dest="write_json",
         action=argparse.BooleanOptionalAction,
-        default=WRITE_JSON,
+        default=parse_bool_env("WRITE_JSON", default=True),
         help="Generate token_report.json in addition to markdown report.",
     )
     parser.add_argument(
         "--lang",
-        default=REPORT_LANG,
+        default=os.environ.get("REPORT_LANG"),
         help="Report/console language: en, pt-br, pt-pt, es.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.since_days is None and args.since_date is None:
+        args.since_date = os.environ.get("SINCE_DATE") or None
+        if args.since_date is None:
+            args.since_days = parse_optional_int_env("SINCE_DAYS")
+    return args
 
 
 def configure_runtime(args: argparse.Namespace) -> None:
@@ -522,10 +562,17 @@ def configure_runtime(args: argparse.Namespace) -> None:
     global WRITE_JSON
     global REPORT_LANG
 
-    if args.since_days is not None and args.since_days < 0:
-        raise ValueError("--since-days must be >= 0")
-    if args.since_date:
+    if args.since_days is not None:
+        if args.since_days < 0:
+            raise ValueError("--since-days must be >= 0")
         try:
+            datetime.now(timezone.utc) - timedelta(days=args.since_days)
+        except OverflowError as exc:
+            raise ValueError("--since-days is too large") from exc
+    if args.since_date is not None:
+        try:
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", args.since_date):
+                raise ValueError(args.since_date)
             datetime.strptime(str(args.since_date), "%Y-%m-%d")
         except ValueError as exc:
             raise ValueError("--since-date must be in YYYY-MM-DD format") from exc
@@ -562,7 +609,7 @@ def format_percent(value: float) -> str:
 def sanitize_text(value: Any) -> str:
     if value is None:
         return ""
-    text = str(value).replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))
     return " ".join(text.split())
 
 
@@ -580,7 +627,7 @@ def format_table_cell(value: Any, limit: int | None = None) -> str:
     text = sanitize_text(value)
     if limit is not None:
         text = truncate_text(text, limit)
-    return text.replace("|", "\\|")
+    return re.sub(r"([\\`*_{}\[\]<>|~&!])", r"\\\1", text)
 
 
 def short_session_id(session_id: str | None, size: int = 8) -> str:
@@ -606,7 +653,11 @@ def make_safe_filename(name: str, fallback: str = "unknown", limit: int = 80) ->
     safe = "".join(safe_chars).strip("._")
     if not safe:
         safe = fallback
-    return safe[:limit]
+    # Leave room for the extension and collision suffix on UTF-8 filesystems.
+    safe = safe[:limit].encode("utf-8")[:180].decode("utf-8", errors="ignore").rstrip(".")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", safe.split(".")[0], re.I):
+        safe = "_" + safe
+    return safe
 
 
 def normalize_path_for_compare(value: str | None) -> str:
@@ -631,11 +682,14 @@ def iter_session_files() -> list[Path]:
 
 
 def derive_project_name(meta: dict[str, Any]) -> str:
-    git_info = meta.get("git") or {}
-    repository_url = git_info.get("repository_url")
+    git_info = meta.get("git")
+    repository_url = git_info.get("repository_url") if isinstance(git_info, dict) else None
     if isinstance(repository_url, str) and repository_url:
-        parsed = urlparse(repository_url)
-        name = Path(parsed.path).name
+        try:
+            path = urlparse(repository_url).path
+        except ValueError:
+            path = ""
+        name = PurePosixPath(path.rsplit(":", 1)[-1]).name
         if name.endswith(".git"):
             name = name[:-4]
         if name:
@@ -643,7 +697,7 @@ def derive_project_name(meta: dict[str, Any]) -> str:
 
     cwd = meta.get("cwd")
     if isinstance(cwd, str) and cwd:
-        path = Path(cwd)
+        path = PurePosixPath(cwd.replace("\\", "/"))
         if path.name:
             return path.name
 
@@ -666,7 +720,7 @@ def classify_workspace(cwd: str | None) -> str:
     normalized = normalize_path_for_compare(cwd)
     codex_home_normalized = normalize_path_for_compare(str(CODEX_HOME))
     worktree_marker = f"{codex_home_normalized}/worktrees"
-    if normalized.startswith(worktree_marker):
+    if normalized == worktree_marker or normalized.startswith(worktree_marker + "/"):
         return "codex worktree"
     return "repo root/other"
 
@@ -677,20 +731,16 @@ def is_subagent_session(meta: dict[str, Any]) -> bool:
 
 
 def get_parent_session_id(meta: dict[str, Any]) -> str | None:
-    if meta.get("forked_from_id"):
-        return meta["forked_from_id"]
-
     source = meta.get("source")
-    if isinstance(source, dict):
-        parent_id = (
-            source.get("subagent", {})
-            .get("thread_spawn", {})
-            .get("parent_thread_id")
-        )
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    if isinstance(spawn, dict):
+        parent_id = spawn.get("parent_thread_id")
         if isinstance(parent_id, str) and parent_id:
             return parent_id
 
-    return None
+    parent_id = meta.get("forked_from_id")
+    return parent_id if isinstance(parent_id, str) and parent_id else None
 
 
 def get_subagent_label(meta: dict[str, Any]) -> str:
@@ -710,7 +760,7 @@ def session_in_range(session: dict[str, Any], cutoff: datetime | None) -> bool:
     if not cutoff:
         return True
     ts = parse_iso_datetime(session.get("timestamp_start"))
-    return ts is None or ts >= cutoff
+    return ts is not None and ts >= cutoff
 
 
 def estimate_instruction_tokens(char_count: int) -> int:
@@ -780,24 +830,32 @@ def get_cached_input_to_output_ratio(session: dict[str, Any]) -> float | None:
     return session.get("cached_input_to_output_ratio", session.get("cached_output_ratio"))
 
 
+def iter_json_objects(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(obj, dict):
+            yield obj
+
+
 def parse_session(jsonl_path: Path) -> dict[str, Any] | None:
     try:
-        lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
+        with jsonl_path.open(encoding="utf-8-sig", errors="replace") as log:
+            return parse_session_events(jsonl_path, iter_json_objects(log))
+    except OSError:
         return None
 
-    if not lines:
+
+def parse_session_events(
+    jsonl_path: Path, events: Iterator[dict[str, Any]]
+) -> dict[str, Any] | None:
+    first = next(events, {})
+    meta = first.get("payload")
+    if first.get("type") != "session_meta" or not isinstance(meta, dict):
         return None
 
-    try:
-        first = json.loads(lines[0])
-    except json.JSONDecodeError:
-        return None
-
-    if first.get("type") != "session_meta":
-        return None
-
-    meta = first.get("payload", {})
     base_instruction_text = (
         (meta.get("base_instructions") or {}).get("text")
         if isinstance(meta.get("base_instructions"), dict)
@@ -818,17 +876,15 @@ def parse_session(jsonl_path: Path) -> dict[str, Any] | None:
     max_user_instruction_chars = 0
     turn_count = 0
 
-    for line in lines[1:]:
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
+    for obj in events:
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
             continue
 
         obj_type = obj.get("type")
 
         if obj_type == "turn_context":
             turn_count += 1
-            payload = obj.get("payload", {})
             user_instructions = payload.get("user_instructions")
             if isinstance(user_instructions, str):
                 max_user_instruction_chars = max(
@@ -839,30 +895,40 @@ def parse_session(jsonl_path: Path) -> dict[str, Any] | None:
         if obj_type != "event_msg":
             continue
 
-        payload = obj.get("payload", {})
         payload_type = payload.get("type")
 
         if payload_type == "token_count":
-            info = payload.get("info") or {}
-            totals = info.get("total_token_usage") or {}
-            if totals:
-                usage_total = {
-                    "input_tokens": int(totals.get("input_tokens", 0)),
-                    "cached_input_tokens": int(totals.get("cached_input_tokens", 0)),
-                    "output_tokens": int(totals.get("output_tokens", 0)),
-                    "reasoning_output_tokens": int(
-                        totals.get("reasoning_output_tokens", 0)
-                    ),
-                    "total_tokens": int(totals.get("total_tokens", 0)),
-                }
+            info = payload.get("info")
+            totals = info.get("total_token_usage") if isinstance(info, dict) else None
+            if not isinstance(totals, dict) or not usage_total.keys() & totals.keys():
+                continue
+            counts = {}
+            for key in usage_total:
+                value = totals.get(key, 0)
+                if type(value) is int and 0 <= value <= 2**64 - 1:
+                    counts[key] = value
+                elif (
+                    isinstance(value, str)
+                    and len(value) <= 20
+                    and value.isascii()
+                    and value.isdecimal()
+                    and int(value) <= 2**64 - 1
+                ):
+                    counts[key] = int(value)
+                else:
+                    break
+            if len(counts) == len(usage_total):
+                if "total_tokens" not in totals:
+                    counts["total_tokens"] = counts["input_tokens"] + counts["output_tokens"]
+                usage_total = counts
 
         elif payload_type == "user_message":
             text = payload.get("message", "")
-            if text:
+            if isinstance(text, str) and text:
                 prompts.append(
                     {
                         "text": text,
-                        "timestamp": obj.get("timestamp"),
+                        "timestamp": text_field(obj, "timestamp"),
                     }
                 )
 
@@ -870,6 +936,9 @@ def parse_session(jsonl_path: Path) -> dict[str, Any] | None:
             final_message = payload.get("last_agent_message")
 
     instruction_chars = base_instruction_chars + max_user_instruction_chars
+    cwd = text_field(meta, "cwd")
+    timestamp_start = text_field(meta, "timestamp") or text_field(first, "timestamp")
+    is_subagent = is_subagent_session(meta)
 
     cached_input_to_output_ratio = compute_cached_input_to_output_ratio(
         {"usage": usage_total, "prompts": prompts}
@@ -878,17 +947,17 @@ def parse_session(jsonl_path: Path) -> dict[str, Any] | None:
     return {
         "file": str(jsonl_path),
         "project": derive_project_name(meta),
-        "session_id": meta.get("id") or jsonl_path.stem,
+        "session_id": text_field(meta, "id") or jsonl_path.stem,
         "parent_session_id": get_parent_session_id(meta),
-        "is_subagent": is_subagent_session(meta),
-        "subagent_label": get_subagent_label(meta) if is_subagent_session(meta) else None,
-        "agent_role": meta.get("agent_role"),
-        "originator": meta.get("originator"),
+        "is_subagent": is_subagent,
+        "subagent_label": get_subagent_label(meta) if is_subagent else None,
+        "agent_role": text_field(meta, "agent_role"),
+        "originator": text_field(meta, "originator"),
         "source": meta.get("source"),
         "source_kind": normalize_source(meta.get("source")),
-        "cwd": meta.get("cwd"),
-        "workspace_kind": classify_workspace(meta.get("cwd")),
-        "timestamp_start": meta.get("timestamp") or first.get("timestamp"),
+        "cwd": cwd,
+        "workspace_kind": classify_workspace(cwd),
+        "timestamp_start": timestamp_start,
         "usage": usage_total,
         "total_tokens": usage_total["total_tokens"],
         "input_output_ratio": compute_input_output_ratio({"usage": usage_total, "prompts": prompts}),
@@ -903,6 +972,15 @@ def parse_session(jsonl_path: Path) -> dict[str, Any] | None:
         "prompts": prompts,
         "final_message": final_message,
     }
+
+
+def text_field(obj: dict[str, Any], key: str) -> str | None:
+    value = obj.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def session_completeness(session: dict[str, Any]) -> tuple[int, int, int]:
+    return session["total_tokens"], session["prompt_count"], session["turn_count"]
 
 
 def analyze_all() -> tuple[
@@ -923,15 +1001,17 @@ def analyze_all() -> tuple[
             continue
         if not session_in_range(session, cutoff):
             continue
-        projects[session["project"]].append(session)
-        sessions_by_id[session["session_id"]] = session
+        session_id = session["session_id"]
+        previous = sessions_by_id.get(session_id)
+        if previous is None or session_completeness(session) > session_completeness(previous):
+            sessions_by_id[session_id] = session
 
     children_by_parent: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for sessions in projects.values():
-        for session in sessions:
-            parent_id = session.get("parent_session_id")
-            if parent_id:
-                children_by_parent[parent_id].append(session)
+    for session in sessions_by_id.values():
+        projects[session["project"]].append(session)
+        parent_id = session.get("parent_session_id")
+        if session["is_subagent"] and parent_id and parent_id != session["session_id"]:
+            children_by_parent[parent_id].append(session)
 
     return projects, children_by_parent, sessions_by_id
 
@@ -1006,7 +1086,7 @@ def compute_descendant_subagent_stats(
     total_tokens = 0
     total_count = 0
     stack = list(children_by_parent.get(session_id, []))
-    visited: set[str] = set()
+    visited = {session_id}
 
     while stack:
         child = stack.pop()
@@ -1201,16 +1281,16 @@ def write_report(
                 tokens=format_tokens(session["total_tokens"]),
             )
         )
-        lines.append(tr("report_session_label", session_id=session["session_id"]))
+        lines.append(tr("report_session_label", session_id=format_table_cell(session["session_id"])))
         if session.get("timestamp_start"):
             lines.append(
                 tr(
                     "report_started_label",
-                    value=session["timestamp_start"][:19].replace("T", " "),
+                    value=format_table_cell(session["timestamp_start"][:19].replace("T", " ")),
                 )
             )
         if session.get("cwd"):
-            lines.append(tr("report_cwd_label", value=session["cwd"]))
+            lines.append(tr("report_cwd_label", value=format_table_cell(session["cwd"])))
         child_count = len(children_by_parent.get(session["session_id"], []))
         lines.append(tr("report_direct_subagents_label", count=child_count))
 
@@ -1228,7 +1308,7 @@ def write_report(
         if session["prompts"]:
             first_prompt = get_first_prompt_text(session, limit=400)
             lines.append(tr("report_first_prompt_label"))
-            lines.append(f"  > {first_prompt}")
+            lines.append(f"  > {format_table_cell(first_prompt)}")
         lines.append("")
 
     lines.extend(
@@ -1261,8 +1341,9 @@ def write_report(
         ]
     )
 
+    overhead_outliers = find_subagent_overhead_outliers(projects, children_by_parent)
     for index, (project_name, session, descendant_count, descendant_tokens) in enumerate(
-        find_subagent_overhead_outliers(projects, children_by_parent), 1
+        overhead_outliers, 1
     ):
         overhead_ratio = descendant_tokens / max(session["total_tokens"], 1)
         lines.append(
@@ -1371,9 +1452,8 @@ def write_report(
         ]
     )
 
-    for index, (project_name, session) in enumerate(
-        find_instruction_heavy_sessions(projects), 1
-    ):
+    instruction_outliers = find_instruction_heavy_sessions(projects)
+    for index, (project_name, session) in enumerate(instruction_outliers, 1):
         lines.append(
             f"| {index} | {format_table_cell(project_name, limit=80)} | `{short_session_id(session['session_id'])}` "
             f"| {format_tokens(session['base_instruction_chars'])} "
@@ -1420,35 +1500,33 @@ def write_report(
             )
         )
 
-    hottest_overhead = find_subagent_overhead_outliers(projects, children_by_parent, top_n=1)
-    if hottest_overhead:
-        project_name, parent_session, descendant_count, descendant_tokens = hottest_overhead[0]
+    if overhead_outliers:
+        project_name, parent_session, descendant_count, descendant_tokens = overhead_outliers[0]
         overhead_ratio = descendant_tokens / max(parent_session["total_tokens"], 1)
         lines.append(
             tr(
                 "insight_hotspot",
-                session_id=parent_session["session_id"],
-                project=project_name,
+                session_id=format_table_cell(parent_session["session_id"]),
+                project=format_table_cell(project_name),
                 descendant_count=descendant_count,
                 descendant_tokens=format_tokens(descendant_tokens),
                 overhead_ratio=format_percent(overhead_ratio * 100),
             )
         )
 
-    heaviest_instruction_sessions = find_instruction_heavy_sessions(projects, top_n=1)
-    if heaviest_instruction_sessions:
-        project_name, session = heaviest_instruction_sessions[0]
+    if instruction_outliers:
+        project_name, session = instruction_outliers[0]
         lines.append(
             tr(
                 "insight_instruction_heavy",
-                session_id=session["session_id"],
-                project=project_name,
+                session_id=format_table_cell(session["session_id"]),
+                project=format_table_cell(project_name),
                 instruction_chars=format_tokens(session["instruction_chars"]),
                 instruction_tokens=format_tokens(session["instruction_token_estimate"]),
             )
         )
 
-    report_path.write_text("\n".join(lines) + "\n")
+    write_report_file(report_path, "\n".join(lines) + "\n")
     return report_path
 
 
@@ -1600,19 +1678,27 @@ def build_json_report(
 def write_json_report(report_data: dict[str, Any]) -> Path:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     json_path = OUTPUT_DIR / "token_report.json"
-    json_path.write_text(json.dumps(report_data, ensure_ascii=False, indent=2) + "\n")
+    write_report_file(json_path, json.dumps(report_data, ensure_ascii=False, indent=2) + "\n")
     return json_path
+
+
+def write_report_file(path: Path, content: str) -> None:
+    with path.open("x", encoding="utf-8", errors="backslashreplace") as report:
+        report.write(content)
 
 
 def write_prompts_by_project(projects: dict[str, list[dict[str, Any]]]) -> Path:
     prompts_dir = OUTPUT_DIR / "prompts"
     prompts_dir.mkdir(parents=True, exist_ok=True)
 
-    for project_name, sessions in projects.items():
+    used_names: set[str] = set()
+    for project_name, sessions in sorted(projects.items()):
         all_prompts = []
+        sessions_with_prompts = 0
         for session in sessions:
-            if session["is_subagent"]:
+            if session["is_subagent"] or not session["prompts"]:
                 continue
+            sessions_with_prompts += 1
             for prompt in session["prompts"]:
                 all_prompts.append(
                     {
@@ -1625,17 +1711,24 @@ def write_prompts_by_project(projects: dict[str, list[dict[str, Any]]]) -> Path:
         if not all_prompts:
             continue
 
-        all_prompts.sort(key=lambda item: item["timestamp"] or "")
-        safe_name = make_safe_filename(project_name)
-        out_path = prompts_dir / f"{safe_name}.md"
+        earliest = datetime.min.replace(tzinfo=timezone.utc)
+        all_prompts.sort(key=lambda item: parse_iso_datetime(item["timestamp"]) or earliest)
+        safe_name = make_safe_filename(unicodedata.normalize("NFC", project_name))
+        filename = f"{safe_name}.md"
+        suffix = 1
+        while filename.casefold() in used_names:
+            suffix += 1
+            filename = f"{safe_name}-{suffix}.md"
+        used_names.add(filename.casefold())
+        out_path = prompts_dir / filename
 
         lines = [
-            tr("prompts_title", project=project_name),
+            tr("prompts_title", project=format_table_cell(project_name)),
             "",
             tr(
                 "prompts_summary",
                 prompt_count=len(all_prompts),
-                session_count=len(sessions),
+                session_count=sessions_with_prompts,
             ),
             "",
         ]
@@ -1650,18 +1743,21 @@ def write_prompts_by_project(projects: dict[str, list[dict[str, Any]]]) -> Path:
                 tr(
                     "prompts_session_item",
                     index=index,
-                    timestamp=timestamp,
-                    session_id=prompt["session_id"][:8],
+                    timestamp=format_table_cell(timestamp),
+                    session_id=format_table_cell(prompt["session_id"][:8]),
                 )
             )
             lines.append("")
             if REDACT_PROMPTS:
                 lines.append(redact_prompt_text(prompt["text"]))
             else:
-                lines.append(prompt["text"])
+                text = prompt["text"]
+                longest_run = max((len(run) for run in re.findall(r"`+", text)), default=0)
+                fence = "`" * max(3, longest_run + 1)
+                lines.extend([fence, text, fence])
             lines.append("")
 
-        out_path.write_text("\n".join(lines))
+        write_report_file(out_path, "\n".join(lines))
 
     return prompts_dir
 
@@ -1703,13 +1799,13 @@ def print_summary(
 
     print(f"\n{tr('console_top_10')}")
     for project_name, session in find_costly_sessions(projects, top_n=10):
-        started = session["timestamp_start"][:10] if session["timestamp_start"] else "?"
+        started = sanitize_text(session["timestamp_start"])[:10] or "?"
         first_prompt = tr("console_no_prompt")
         if session["prompts"]:
             first_prompt = get_first_prompt_text(session, limit=max(50, terminal_columns - 12))
         prompt_width = max(50, terminal_columns - 12)
         print(
-            f"  [{started}] {project_name}: {format_tokens(session['total_tokens'])}"
+            f"  [{started}] {sanitize_text(project_name)}: {format_tokens(session['total_tokens'])}"
         )
         print(f"      {truncate_text(first_prompt, prompt_width)}")
         print("")
@@ -1724,19 +1820,24 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(tr("console_scanning"))
-    projects, children_by_parent, sessions_by_id = analyze_all()
-    summaries = summarize_projects(projects)
+    try:
+        projects, children_by_parent, sessions_by_id = analyze_all()
+        summaries = summarize_projects(projects)
+        prepare_output_dir(args.output_dir)
+        report_path = write_report(projects, summaries, children_by_parent, sessions_by_id)
+        json_path = None
+        if WRITE_JSON:
+            report_data = build_json_report(projects, summaries, children_by_parent, sessions_by_id)
+            json_path = write_json_report(report_data)
+        prompts_dir = write_prompts_by_project(projects)
+    except (OSError, ValueError) as exc:
+        print(f"{tr('error_prefix')}: {sanitize_text(exc)}", file=sys.stderr)
+        return 1
 
     print(tr("console_found_projects", count=len(projects)))
+    if not projects:
+        print(tr("console_empty"))
     print_summary(summaries, projects)
-
-    report_path = write_report(projects, summaries, children_by_parent, sessions_by_id)
-    json_path = None
-    if WRITE_JSON:
-        report_data = build_json_report(projects, summaries, children_by_parent, sessions_by_id)
-        json_path = write_json_report(report_data)
-    prompts_dir = write_prompts_by_project(projects)
-
     print("\n" + tr("console_full_report", path=report_path))
     if json_path:
         print(tr("console_json_report", path=json_path))
@@ -1745,4 +1846,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
+    sys.stderr.reconfigure(errors="backslashreplace")
     sys.exit(main(sys.argv[1:]))

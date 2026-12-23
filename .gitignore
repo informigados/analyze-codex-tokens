@@ -1,6 +1,14 @@
 __pycache__/
 *.py[cod]
 
+# Private logs, local settings and credentials
+.codex/
+.env
+.env.*
+!.env.example
+*.jsonl
+*.sqlite*
+
 # Local generated artifacts
 token_report.md
 token_report.json
@@ -9,3 +17,6 @@ reports/
 
 # Test/cache tooling
 .pytest_cache/
+.benchmarks/
+.tmp-test/
+.venv/

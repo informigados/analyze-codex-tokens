@@ -1,6 +1,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime
@@ -24,6 +26,128 @@ class AnalyzeCodexTokensTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.mod = load_module()
+
+    def write_session(self, path, session_id, project, tokens, *, source="cli"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        events = [
+            {"type": "session_meta", "payload": {
+                "id": session_id, "cwd": f"C:\\example\\{project}",
+                "timestamp": "2026-01-02T09:00:00", "source": source,
+            }},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": tokens - 2, "output_tokens": 2},
+            }}},
+            {"type": "event_msg", "timestamp": "2026-01-02T09:05:00Z", "payload": {
+                "type": "user_message", "message": "Example prompt á 東京 with ```",
+            }},
+        ]
+        path.write_text("\n".join(map(json.dumps, events)) + "\n", encoding="utf-8-sig")
+
+    def run_cli(self, *args, env=None):
+        config = ("CODEX_HOME", "OUTPUT_DIR", "REPORT_LANG", "SINCE_DATE",
+                  "SINCE_DAYS", "REDACT_PROMPTS", "WRITE_JSON")
+        clean_env = {key: value for key, value in os.environ.items() if key not in config}
+        clean_env.update(env or {})
+        return subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), *map(str, args)],
+            env=clean_env, capture_output=True, encoding="utf-8", errors="replace",
+            timeout=15,
+        )
+
+    def test_malformed_and_partial_records_keep_last_valid_usage(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "session.jsonl"
+            self.write_session(path, "session", "demo", 10, source={"subagent": "review"})
+            with path.open("a", encoding="utf-8") as file:
+                file.write('null\n[]\n{"type":"turn_context","payload":null}\n')
+                file.write('{"type":"event_msg","payload":{"type":"user_message","message":[]}}\n')
+                file.write('{"type":"event_msg","payload":{"type":"token_count","info":'
+                           '{"total_token_usage":{"total_tokens":null}}}}\n')
+                file.write('{"type":"event_msg","payload":')
+            session = self.mod.parse_session(path)
+            self.assertEqual(session["project"], "demo")
+            self.assertEqual(session["total_tokens"], 10)
+            self.assertEqual(session["prompt_count"], 1)
+            self.assertTrue(session["is_subagent"])
+            self.assertIsNone(session["parent_session_id"])
+
+    def test_cli_deduplicates_and_applies_explicit_filter_over_environment(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            self.write_session(root / "sessions" / "active.jsonl", "demo", "project", 10)
+            self.write_session(root / "archived_sessions" / "archive.jsonl", "demo", "project", 12)
+            report = root / "export"
+            result = self.run_cli(
+                "--codex-home", root, "--output-dir", report, "--since-days", "0",
+                "--redact-prompts", "--lang", "pt-br", env={"SINCE_DATE": "2030-01-01"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads((report / "token_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["metadata"]["range"], "all_time")
+            self.assertEqual(data["totals"]["sessions"], 1)
+            self.assertEqual(data["totals"]["total_tokens"], 12)
+            for content in [result.stdout, *(p.read_text(encoding="utf-8")
+                                             for p in report.rglob("*") if p.is_file())]:
+                self.assertNotIn("Example prompt", content)
+                self.assertIn("[redacted prompt:", content)
+            self.assertIn("Análise", (report / "token_report.md").read_text(encoding="utf-8"))
+
+    def test_cli_uses_utc_filter_and_preserves_existing_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            self.write_session(root / "sessions" / "demo.jsonl", "demo", "project", 8)
+            report = root / "export"
+            result = self.run_cli(
+                "--codex-home", root, "--output-dir", report, "--since-date", "2026-01-02",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            path = report / "prompts" / "project.md"
+            original = path.read_text(encoding="utf-8")
+            self.assertIn("````\nExample prompt á 東京 with ```\n````", original)
+            retry = self.run_cli("--codex-home", root, "--output-dir", report,
+                                 "--redact-prompts", "--no-json")
+            self.assertEqual(retry.returncode, 1)
+            self.assertNotIn("Traceback", retry.stderr)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_cli_handles_windows_filenames_and_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            for idx, project in enumerate(("AUX", "demo one", "demo_one", "Demo_One")):
+                self.write_session(root / "sessions" / f"{idx}.jsonl", str(idx), project, 10)
+            result = self.run_cli("--codex-home", root, "--output-dir", root / "export", "--no-json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            files = list((root / "export" / "prompts").glob("*.md"))
+            self.assertEqual(len(files), 4)
+            self.assertEqual(len({path.name.casefold() for path in files}), 4)
+            self.assertIn("_AUX.md", {path.name for path in files})
+            self.assertFalse((root / "export" / "token_report.json").exists())
+
+    def test_spawn_parent_takes_precedence_and_cycle_skips_root(self):
+        source = {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}}
+        self.assertEqual(self.mod.get_parent_session_id(
+            {"source": source, "forked_from_id": "fork"}
+        ), "parent")
+        parent = {"session_id": "parent", "is_subagent": True, "total_tokens": 50}
+        child = {"session_id": "child", "is_subagent": True, "total_tokens": 10}
+        self.assertEqual(self.mod.compute_descendant_subagent_stats(
+            "parent", {"parent": [child], "child": [parent]}
+        ), (1, 10))
+
+    def test_cli_version_and_invalid_filters(self):
+        version = self.run_cli("--version")
+        self.assertEqual(version.returncode, 0)
+        self.assertTrue(version.stdout.strip().endswith("1.1.0"))
+        for flags in [
+            ("--since-days", "-1"),
+            ("--since-days", "1000000000"),
+            ("--since-date", "2026-1-02"),
+            ("--since-days", "1", "--since-date", "2026-01-02"),
+        ]:
+            with self.subTest(flags=flags):
+                result = self.run_cli(*flags)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_parse_session_extracts_usage_and_prompt(self):
         with tempfile.TemporaryDirectory() as tmp_dir:

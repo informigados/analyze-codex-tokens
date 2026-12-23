@@ -1,43 +1,15 @@
-# 🔐 Security Policy
+# Security policy
 
-> ℹ️ **Codex** is an OpenAI product. This repository is an independent analyzer and is not an official OpenAI repository.
+The latest release receives security fixes. Upgrade to the latest release before testing whether an issue still applies.
 
-## ✅ Supported Versions
+## Report a vulnerability privately
 
-This project currently follows a simple support model:
+Use the repository's [private vulnerability reporting form](https://github.com/informigados/analyze-codex-tokens/security/advisories/new). Include the affected version, operating system, impact, and steps that reproduce the issue using synthetic data.
 
-| Version | Status |
-| ------- | ------ |
-| Latest release (`main`) | ✅ Supported |
-| Older releases | ⚠️ Best effort |
+Keep credentials, private logs, and vulnerability details out of public issues and pull requests.
 
-## 🚨 Reporting a Vulnerability
+## Handling local data
 
-If you find a security issue, please report it responsibly:
+The analyzer reads local Codex logs and writes local reports. The source logs and generated reports can contain sensitive data. `--redact-prompts` replaces extracted prompt text with character counts. Paths, project names, timestamps, and session identifiers can still appear. Review all generated files before sharing them.
 
-1. Prefer **GitHub Security Advisories (private report)** for this repository.
-2. If private reporting is unavailable, open an issue titled: `SECURITY: <short summary>`.
-3. Do **not** include secrets, tokens, private logs, or exploit code in public issues.
-
-Please include:
-
-- Affected file(s) and function(s)
-- Reproduction steps
-- Expected vs actual behavior
-- Impact assessment
-- Suggested fix (optional)
-
-## ⏱️ Response Expectations
-
-- Initial triage response: up to **7 days**
-- Status updates for validated issues: every **7-14 days**
-- Fix timeline depends on severity and maintainer availability
-
-## 🛡️ Scope Notes
-
-This script is local/offline-oriented and does not run a network service.  
-Main risks are usually related to:
-
-- Unsafe handling of local logs
-- Accidental exposure of sensitive prompt content
-- Misconfiguration of output/report directories
+Use an output directory you control. Use a fresh destination for an export you intend to share, especially if previous runs included raw prompts. Keep session logs and generated reports out of version control.
